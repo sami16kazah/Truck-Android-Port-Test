@@ -51,6 +51,7 @@ static void d_Unacquire(CPU* c) { RETURN_STD(DI_OK, 1); }
 static void d_GetDeviceState(CPU* c) {
     DiDev* d = dev(c);
     uint32_t n = ARG(1), p = ARG(2);
+    if (g_trace_hle > 1) rt_log("GetDeviceState(%s, %u)", d->kind == DEV_KBD ? "kbd" : "mouse", n);
     plat_pump_events();
     memset(G(p), 0, n);
     if (d->kind == DEV_KBD) {
@@ -69,6 +70,7 @@ static void d_GetDeviceState(CPU* c) {
 static void d_GetDeviceData(CPU* c) {
     DiDev* d = dev(c);
     uint32_t objsz = ARG(1), out = ARG(2), pn = ARG(3), flags = ARG(4);
+    if (g_trace_hle > 1) rt_log("GetDeviceData(%s, %u, n=%u, flags %x)", d->kind == DEV_KBD ? "kbd" : "mouse", objsz, gr32(pn), flags);
     uint32_t max = gr32(pn);
     DiEvent ev[256];
     if (max > 256) max = 256;

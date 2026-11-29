@@ -304,10 +304,15 @@ static void u_MsgWaitForMultipleObjects(CPU* c) {
 static void u_GetCursorPos(CPU* c) {
     int x, y;
     plat_mouse_pos(&x, &y);
+    if (g_trace_hle > 1) rt_log("GetCursorPos -> %d,%d", x, y);
     gw32(ARG(0), (uint32_t)x); gw32(ARG(0) + 4, (uint32_t)y);
     RETURN_STD(1, 1);
 }
-static void u_SetCursorPos(CPU* c) { plat_warp_mouse((int)ARG(0), (int)ARG(1)); RETURN_STD(1, 2); }
+static void u_SetCursorPos(CPU* c) {
+    if (g_trace_hle > 1) rt_log("SetCursorPos(%d,%d)", (int)ARG(0), (int)ARG(1));
+    plat_warp_mouse((int)ARG(0), (int)ARG(1));
+    RETURN_STD(1, 2);
+}
 static void u_ShowCursor(CPU* c) {
     g_cursor_count += ARG(0) ? 1 : -1;
     RETURN_STD((uint32_t)g_cursor_count, 1);

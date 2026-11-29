@@ -69,14 +69,17 @@ int plat_key_events(DiEvent* out, int max, bool remove) {
     pthread_mutex_unlock(&g_ilock);
     return n;
 }
+static void ptr_step(void);
 int plat_mouse_events(DiEvent* out, int max, bool remove) {
     pthread_mutex_lock(&g_ilock);
+    if (remove) ptr_step();
     int n = take_ev(g_mev, &g_mh, g_mt, out, max, remove);
     pthread_mutex_unlock(&g_ilock);
     return n;
 }
 void plat_mouse_take_delta(int* dx, int* dy, int* dz) {
     pthread_mutex_lock(&g_ilock);
+    ptr_step();
     *dx = g_mdx; *dy = g_mdy; *dz = g_mdz;
     g_mdx = g_mdy = g_mdz = 0;
     pthread_mutex_unlock(&g_ilock);
@@ -84,13 +87,17 @@ void plat_mouse_take_delta(int* dx, int* dy, int* dz) {
 uint8_t plat_mouse_buttons(void) { return g_mbtn; }
 void plat_mouse_pos(int* x, int* y) { *x = g_mx; *y = g_my; }
 void plat_warp_mouse(int x, int y) {
-#ifndef __ANDROID__
-    int dw, dh;
-    SDL_GetWindowSize(g_win, &dw, &dh);
-    if (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS)
-        SDL_WarpMouseInWindow(g_win, x * dw / (g_guest_w ? g_guest_w : 1), y * dh / (g_guest_h ? g_guest_h : 1));
-#endif
+    /* only the model: warping the host pointer would feed a fake delta back in */
+    pthread_mutex_lock(&g_ilock);
     g_mx = x; g_my = y;
+    pthread_mutex_unlock(&g_ilock);
+}
+
+static void clamp_cursor(void) {
+    if (g_mx < 0) g_mx = 0;
+    if (g_my < 0) g_my = 0;
+    if (g_mx >= g_guest_w) g_mx = g_guest_w - 1;
+    if (g_my >= g_guest_h) g_my = g_guest_h - 1;
 }
 
 /* ---------------------------------------------------------------- key maps */
@@ -174,26 +181,99 @@ static void to_guest_xy(float wx, float wy, int* gx, int* gy) {
     *gy = (int)(wy * (float)g_guest_h / (float)(h ? h : 1));
 }
 
-void plat_mouse_button(int b, bool down) {
+static void mouse_button_now(int b, bool down) {
     static const uint32_t dn[3] = {0x201, 0x204, 0x207}, up[3] = {0x202, 0x205, 0x208};
-    pthread_mutex_lock(&g_ilock);
     if (down) g_mbtn |= (uint8_t)(1u << b); else g_mbtn &= (uint8_t)~(1u << b);
     push_ev(g_mev, &g_mt, &g_mh, 12 + (uint32_t)b, down ? 0x80 : 0);   /* DIMOFS_BUTTON0.. */
-    pthread_mutex_unlock(&g_ilock);
     uint32_t mk = (g_mbtn & 1 ? 1u : 0) | (g_mbtn & 2 ? 2u : 0) | (g_mbtn & 4 ? 0x10u : 0);
     plat_post_msg(down ? dn[b] : up[b], mk, ((uint32_t)g_my << 16) | ((uint32_t)g_mx & 0xFFFF));
 }
 
-void plat_mouse_move_abs(int gx, int gy) {
-    pthread_mutex_lock(&g_ilock);
-    int dx = gx - g_mx, dy = gy - g_my;
-    g_mdx += dx; g_mdy += dy;
-    g_mx = gx; g_my = gy;
-    if (dx) push_ev(g_mev, &g_mt, &g_mh, 0, (uint32_t)dx);
-    if (dy) push_ev(g_mev, &g_mt, &g_mh, 4, (uint32_t)dy);
-    pthread_mutex_unlock(&g_ilock);
+static void mouse_delta_now(int dx, int dy) {
+    static int no_di = -1, no_wm = -1;
+    if (no_di < 0) { no_di = getenv("RT_NO_DIMOUSE") != NULL; no_wm = getenv("RT_NO_WMMOUSE") != NULL; }
+    if (!no_di) {
+        g_mdx += dx; g_mdy += dy;
+        if (dx) push_ev(g_mev, &g_mt, &g_mh, 0, (uint32_t)dx);
+        if (dy) push_ev(g_mev, &g_mt, &g_mh, 4, (uint32_t)dy);
+    }
+    g_mx += dx; g_my += dy;
+    clamp_cursor();
     uint32_t mk = (g_mbtn & 1 ? 1u : 0) | (g_mbtn & 2 ? 2u : 0) | (g_mbtn & 4 ? 0x10u : 0);
-    plat_post_msg(0x200, mk, ((uint32_t)gy << 16) | ((uint32_t)gx & 0xFFFF));
+    if (!no_wm) plat_post_msg(0x200, mk, ((uint32_t)g_my << 16) | ((uint32_t)g_mx & 0xFFFF));
+}
+
+/* Absolute pointer input (touch, scripts) is replayed as small relative steps,
+ * one per input poll: the game accelerates large mouse deltas, so a single
+ * jump would overshoot. Button presses wait until the cursor has arrived. */
+typedef struct { int kind, a, b; } PtrAct;   /* kind 0 = move to (a,b), 1 = button a down b */
+#define PQ 64
+static PtrAct g_pq[PQ];
+static int g_pqh, g_pqt;
+#define MAX_STEP 40
+
+static void ptr_push(int kind, int a, int b) {
+    int n = (g_pqt + 1) % PQ;
+    if (n == g_pqh) return;
+    /* consecutive moves: only the last target matters */
+    if (kind == 0 && g_pqh != g_pqt) {
+        int last = (g_pqt + PQ - 1) % PQ;
+        if (g_pq[last].kind == 0) { g_pq[last].a = a; g_pq[last].b = b; return; }
+    }
+    g_pq[g_pqt] = (PtrAct){kind, a, b};
+    g_pqt = n;
+}
+
+/* Relative deltas from the real mouse that are not yet handed to the game. */
+static int g_rel_x, g_rel_y;
+
+/* called with g_ilock held whenever the game polls the mouse.
+ * At most ONE axis moves per poll: input.dll reports the accumulated position
+ * after every X and every Y event and the engine adds the difference each
+ * time, so an X and a Y event in the same batch would count X twice. */
+static void ptr_step(void) {
+    static int axis;
+    if (g_rel_x || g_rel_y) {
+        if (g_rel_x && (axis || !g_rel_y)) { mouse_delta_now(g_rel_x, 0); g_rel_x = 0; }
+        else { mouse_delta_now(0, g_rel_y); g_rel_y = 0; }
+        axis ^= 1;
+        return;
+    }
+    while (g_pqh != g_pqt) {
+        PtrAct* p = &g_pq[g_pqh];
+        if (p->kind == 1) {
+            mouse_button_now(p->a, p->b != 0);
+            g_pqh = (g_pqh + 1) % PQ;
+            continue;
+        }
+        int dx = p->a - g_mx, dy = p->b - g_my;
+        if (!dx && !dy) { g_pqh = (g_pqh + 1) % PQ; continue; }
+        if (dx > MAX_STEP) dx = MAX_STEP;
+        if (dx < -MAX_STEP) dx = -MAX_STEP;
+        if (dy > MAX_STEP) dy = MAX_STEP;
+        if (dy < -MAX_STEP) dy = -MAX_STEP;
+        if (dx && (axis || !dy)) mouse_delta_now(dx, 0);
+        else mouse_delta_now(0, dy);
+        axis ^= 1;
+        break;   /* one step per poll */
+    }
+}
+
+void plat_mouse_button(int b, bool down) {
+    pthread_mutex_lock(&g_ilock);
+    if (g_pqh == g_pqt) mouse_button_now(b, down);
+    else ptr_push(1, b, down);
+    pthread_mutex_unlock(&g_ilock);
+}
+
+void plat_mouse_move_abs(int gx, int gy) {
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    if (gx >= g_guest_w) gx = g_guest_w - 1;
+    if (gy >= g_guest_h) gy = g_guest_h - 1;
+    pthread_mutex_lock(&g_ilock);
+    ptr_push(0, gx, gy);
+    pthread_mutex_unlock(&g_ilock);
 }
 
 static void handle_event(SDL_Event* e) {
@@ -216,24 +296,18 @@ static void handle_event(SDL_Event* e) {
             if (*p < 0x80) plat_post_msg(0x102, *p, 1);  /* WM_CHAR */
         break;
     case SDL_MOUSEMOTION: {
-        if (e->motion.which == SDL_TOUCH_MOUSEID) break;
-        int gx, gy;
-        to_guest_xy((float)e->motion.x, (float)e->motion.y, &gx, &gy);
+        if (e->motion.which == SDL_TOUCH_MOUSEID || getenv("RT_INPUT")) break;
+        /* relative mouse: the game moves its own cursor from DirectInput deltas */
         pthread_mutex_lock(&g_ilock);
-        g_mdx += e->motion.xrel; g_mdy += e->motion.yrel;
-        if (e->motion.xrel) push_ev(g_mev, &g_mt, &g_mh, 0, (uint32_t)e->motion.xrel);
-        if (e->motion.yrel) push_ev(g_mev, &g_mt, &g_mh, 4, (uint32_t)e->motion.yrel);
-        g_mx = gx; g_my = gy;
+        g_rel_x += e->motion.xrel;
+        g_rel_y += e->motion.yrel;
         pthread_mutex_unlock(&g_ilock);
-        uint32_t mk = (g_mbtn & 1 ? 1u : 0) | (g_mbtn & 2 ? 2u : 0) | (g_mbtn & 4 ? 0x10u : 0);
-        plat_post_msg(0x200, mk, ((uint32_t)gy << 16) | ((uint32_t)gx & 0xFFFF));
         break;
     }
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP: {
-        if (e->button.which == SDL_TOUCH_MOUSEID) break;
+        if (e->button.which == SDL_TOUCH_MOUSEID || getenv("RT_INPUT")) break;
         int b = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1 : 2;
-        to_guest_xy((float)e->button.x, (float)e->button.y, &g_mx, &g_my);
         plat_mouse_button(b, e->type == SDL_MOUSEBUTTONDOWN);
         break;
     }
@@ -255,9 +329,15 @@ static void handle_event(SDL_Event* e) {
     }
     case SDL_WINDOWEVENT:
         if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+#ifndef __ANDROID__
+            if (!getenv("RT_NOGRAB")) SDL_SetRelativeMouseMode(SDL_TRUE);
+#endif
             plat_post_msg(0x0006, 1, 0);   /* WM_ACTIVATE */
             plat_post_msg(0x001C, 1, 0);   /* WM_ACTIVATEAPP */
         } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+#ifndef __ANDROID__
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+#endif
             /* releasing all keys avoids stuck input after switching apps */
             for (int i = 0; i < 256; i++) if (g_dikeys[i]) plat_key((uint8_t)i, 0, false);
         }
@@ -267,9 +347,59 @@ static void handle_event(SDL_Event* e) {
     }
 }
 
+/* debug: RT_INPUT="t:click:x,y;t:key:DIK_hex,seconds;t:move:x,y" scripted input (guest coords) */
+typedef struct { double t; int kind, a, b; double dur; int state; } ScriptEv;
+static ScriptEv g_script[64];
+static int g_nscript = -1;
+
+static void script_parse(void) {
+    g_nscript = 0;
+    const char* s = getenv("RT_INPUT");
+    if (!s) return;
+    char buf[2048];
+    snprintf(buf, sizeof buf, "%s", s);
+    char* sv = NULL;
+    for (char* tok = strtok_r(buf, ";", &sv); tok && g_nscript < 64; tok = strtok_r(NULL, ";", &sv)) {
+        ScriptEv* e = &g_script[g_nscript];
+        char kind[16] = {0};
+        double t = 0, dur = 0.15;
+        int a = 0, b = 0;
+        if (sscanf(tok, "%lf:%15[a-z]:%x,%lf", &t, kind, &a, &dur) >= 3 && !strcmp(kind, "key")) {
+            *e = (ScriptEv){t, 2, a, 0, dur, 0};
+        } else if (sscanf(tok, "%lf:%15[a-z]:%d,%d", &t, kind, &a, &b) == 4) {
+            *e = (ScriptEv){t, !strcmp(kind, "click") ? 1 : 3, a, b, 0.15, 0};
+        } else continue;
+        g_nscript++;
+    }
+    rt_log("scripted input: %d events", g_nscript);
+}
+
+static void script_run(void) {
+    if (g_nscript < 0) script_parse();
+    double now = plat_time_s();
+    for (int i = 0; i < g_nscript; i++) {
+        ScriptEv* e = &g_script[i];
+        if (e->state == 0 && now >= e->t) {
+            e->state = 1;
+            if (e->kind == 1 || e->kind == 3) plat_mouse_move_abs(e->a, e->b);
+            if (e->kind == 1) plat_mouse_button(0, true);
+            if (e->kind == 2) plat_key((uint8_t)e->a, 0, true);
+            if (e->kind == 3) e->state = 2;
+            rt_log("script: event %d at %.1fs", i, now);
+        } else if (e->state == 1 && now >= e->t + e->dur) {
+            e->state = 2;
+            if (e->kind == 1) plat_mouse_button(0, false);
+            if (e->kind == 2) plat_key((uint8_t)e->a, 0, false);
+        }
+    }
+}
+
+void debug_scan_tick(void);
 void plat_pump_events(void) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) handle_event(&e);
+    script_run();
+    debug_scan_tick();
 }
 
 bool plat_wait_event(uint32_t ms) {
@@ -288,6 +418,10 @@ void plat_init(void) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#ifndef __ANDROID__
+    /* libdecor's GTK plugin aborts on some compositors; plain decorations are enough */
+    SDL_SetHint("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0)
         rt_fatal("SDL_Init: %s", SDL_GetError());
     g_t0 = SDL_GetPerformanceCounter();

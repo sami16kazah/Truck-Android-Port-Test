@@ -434,3 +434,55 @@ void* com_host(uint32_t obj) {
     uint32_t id = gr32(obj + 4);
     return id < MAX_COM ? g_com_host[id] : NULL;
 }
+
+/* ---------------------------------------------------------------- debug: memory scan
+ * RT_SCAN=<seconds>:<x>,<y> finds int/float pairs (x,y) in guest data and heap,
+ * then RT_SCAN keeps printing them once per second. */
+static uint32_t g_scan_hits[64];
+static int g_scan_n = -1;
+static void scan_range(uint32_t a, uint32_t end, float fx, float fy) {
+    for (; a + 8 <= end && g_scan_n < 64; a += 4) {
+        float f0, f1;
+        memcpy(&f0, g_mem + a, 4);
+        int32_t i0 = (int32_t)gr32(a);
+        for (uint32_t d = 4; d <= 8; d += 4) {
+            memcpy(&f1, g_mem + a + d, 4);
+            int32_t i1 = (int32_t)gr32(a + d);
+            if ((f0 == fx && f1 == fy) || (i0 == (int32_t)fx && i1 == (int32_t)fy)) {
+                g_scan_hits[g_scan_n++] = a;
+                rt_log("scan: %08x (%s) d=%u", a, rt_func_name(a), d);
+            }
+        }
+    }
+}
+void debug_scan_tick(void) {
+    static double t_scan = -1, last;
+    static float fx, fy;
+    if (t_scan < 0) {
+        const char* s = getenv("RT_SCAN");
+        if (!s || sscanf(s, "%lf:%f,%f", &t_scan, &fx, &fy) != 3) { t_scan = 1e9; return; }
+    }
+    double now = plat_time_s();
+    if (g_scan_n < 0 && now >= t_scan) {
+        g_scan_n = 0;
+        for (uint32_t m = 0; m < g_recomp_nmodules; m++)
+            scan_range(g_recomp_modules[m].base, g_recomp_modules[m].base + g_recomp_modules[m].size, fx, fy);
+        uint32_t base, size; bool com;
+        for (uint32_t a = GUEST_ARENA_START; a < 0x40000000u; ) {
+            if (gvquery(a, &base, &size, &com) && com) { scan_range(base, base + size, fx, fy); a = base + size; }
+            else a += 0x10000;
+        }
+        rt_log("scan: %d hits", g_scan_n);
+        last = now;
+    }
+    if (g_scan_n > 0 && now - last >= 0.5) {
+        last = now;
+        char buf[1024]; int o = 0;
+        for (int i = 0; i < g_scan_n && o < 900; i++) {
+            float f0, f1; memcpy(&f0, g_mem + g_scan_hits[i], 4); memcpy(&f1, g_mem + g_scan_hits[i] + 4, 4);
+            o += snprintf(buf + o, sizeof buf - o, " [%08x] i=%d,%d f=%.0f,%.0f", g_scan_hits[i],
+                          (int)gr32(g_scan_hits[i]), (int)gr32(g_scan_hits[i] + 4), f0, f1);
+        }
+        rt_log("watch t=%.1f%s", now, buf);
+    }
+}

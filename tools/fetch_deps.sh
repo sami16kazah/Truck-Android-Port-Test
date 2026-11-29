@@ -12,4 +12,6 @@ if [ ! -d third_party/gl4es ]; then
   git clone https://github.com/ptitSeb/gl4es.git third_party/gl4es
   git -C third_party/gl4es checkout -q "$GL4ES_COMMIT"
 fi
+# only SDL's Java sources are used; its sample project's Gradle wrapper is not needed
+rm -rf third_party/SDL2/android-project/gradle third_party/SDL2/android-project/gradlew*
 echo "dependencies ready"
