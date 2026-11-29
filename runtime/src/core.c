@@ -55,10 +55,12 @@ static void dump_cpu(CPU* c) {
            c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
     /* crude backtrace: return addresses into known code on the stack */
     uint32_t sp = c->esp;
+    /* never read past the top of the guest stack (TEB StackBase) */
+    uint32_t top = c->fs_base ? gr32(c->fs_base + 4) : sp;
     int n = 0;
     for (int i = 0; i < 512 && n < 16; i++) {
         uint32_t a = sp + 4 * i;
-        if (a < 0x10000 || a > 0xFFFFFF00u) break;
+        if (a < 0x10000 || a > 0xFFFFFF00u || a + 4 > top) break;
         uint32_t v = gr32(a);
         for (uint32_t m = 0; m < g_recomp_nmodules; m++) {
             const RecompModule* md = &g_recomp_modules[m];

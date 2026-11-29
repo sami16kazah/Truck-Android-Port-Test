@@ -74,7 +74,9 @@ static void handler(int sig, siginfo_t* si, void* ctx) {
              c->thread_id, c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
         /* return addresses into game code on the guest stack (state of the last call) */
         int n = 0;
+        uint32_t top = c->fs_base ? gr32(c->fs_base + 4) : c->esp;
         for (uint32_t i = 0; i < 1024 && n < 20 && c->esp > 0x10000 && c->esp < 0xFFFF0000u; i++) {
+            if (c->esp + 4 * i + 4 > top) break;
             uint32_t v = gr32(c->esp + 4 * i);
             for (uint32_t m = 0; m < g_recomp_nmodules; m++) {
                 const RecompModule* md = &g_recomp_modules[m];
