@@ -488,16 +488,19 @@ void plat_init(void) {
         rt_fatal("SDL_Init: %s", SDL_GetError());
     g_t0 = SDL_GetPerformanceCounter();
     g_freq = (double)SDL_GetPerformanceFrequency();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(USE_GL4ES)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
-    int ww = 0, wh = 0;
 #else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+#endif
+#ifdef __ANDROID__
+    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI;
+    int ww = 0, wh = 0;
+#else
     Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
     int ww = 1280, wh = 720;
     const char* ws = getenv("RT_WINDOW");
@@ -592,6 +595,12 @@ void plat_gl_swap(void) {
     SDL_GL_SwapWindow(g_win);
 }
 void plat_gl_swap_interval(int n) { SDL_GL_SetSwapInterval(n); }
+
+/* on-screen keyboard for names in the game's dialogs */
+void plat_toggle_text_input(void) {
+    if (SDL_IsTextInputActive()) SDL_StopTextInput();
+    else SDL_StartTextInput();
+}
 
 void plat_set_guest_size(int w, int h) { if (w > 0 && h > 0) { g_guest_w = w; g_guest_h = h; } }
 void plat_get_guest_size(int* w, int* h) { *w = g_guest_w; *h = g_guest_h; }

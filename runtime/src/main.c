@@ -15,7 +15,26 @@ static bool file_exists(const char* dir, const char* name) {
     return stat(p, &st) == 0;
 }
 
+static int game_main(int argc, char** argv);
+
+typedef struct { int argc; char** argv; } MainArgs;
+static int game_thread(void* p) {
+    MainArgs* a = p;
+    return game_main(a->argc, a->argv);
+}
+
 int main(int argc, char** argv) {
+    /* Each guest call is a native C call, so deep game recursion needs more
+     * native stack than Android gives the SDL thread (about 1 MB). */
+    MainArgs a = {argc, argv};
+    SDL_Thread* t = SDL_CreateThreadWithStackSize(game_thread, "game", (size_t)64 << 20, &a);
+    if (!t) return game_main(argc, argv);
+    int rc = 0;
+    SDL_WaitThread(t, &rc);
+    return rc;
+}
+
+static int game_main(int argc, char** argv) {
     const char* dir = NULL;
 #ifdef __ANDROID__
     dir = SDL_AndroidGetExternalStoragePath();

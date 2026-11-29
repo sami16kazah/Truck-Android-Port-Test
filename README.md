@@ -79,7 +79,31 @@ To get a playable APK, build it with your binaries:
 
 ## Status
 
-* Linux desktop: boots to the main menu and renders it with OpenGL; gameplay is being tested.
-* Android: APK pipeline in place; not yet tested on a device.
+* **Linux desktop: playable.** New campaign → company setup dialog → engine start → driving
+  with physics, traffic, HUD, menus, engine sound and streamed music. About 320–420 FPS
+  uncapped on a Ryzen 7 / Radeon 780M laptop.
+* **gl4es path verified on desktop** (`-DTRUCKPORT_GL4ES=ON`, GLES2 context, the same renderer
+  path as Android): renders correctly at 60 FPS (vsync) with the touch overlay.
+* **Android: the APK builds in CI; not yet tested on a device.** The CI APK without game binaries is
+  a placeholder that only shows a message.
 * Not supported yet: C++ exceptions/SEH unwinding (not used during normal play so far),
-  multiplayer, force feedback, analog steering (touch buttons are digital).
+  multiplayer, force feedback, analog (tilt) steering — the touch buttons are digital.
+
+### Touch controls
+
+| Area | Function (game default key) |
+|------|-----------------------------|
+| Bottom left ◀ ▶ | steer (← →); slide between them |
+| Bottom right ▲ / ▼ | accelerate / brake-reverse (↑ ↓) |
+| HB, GEAR+, GEAR- | handbrake (Space), gear up (A) / down (Z) |
+| Second row | ESC, HIDE (collapse driving pad), KEYS (on-screen keyboard), ENG (E), LIGHT (L), HORN (H), CAM (cycles 1–7), MAP (M), ATT (T), DET (D), NOTE (N), ENTER |
+| Anywhere else | moves the game's mouse cursor there and clicks |
+
+The phone's Back button acts as Escape.
+
+### Debug options (desktop)
+
+`RT_TRACE=1|2|3`, `RT_SHOT=<n>` (frame dumps, convert with `tools/ppm2png.py`), `RT_WAV=1`
+(audio dump), `RT_INPUT="12:click:200,160;30:text:Name;36:key:12,0.3"` (scripted input in guest
+coordinates and DIK codes), `RT_SCAN=<t>:<x>,<y>` (find and watch values in guest memory),
+`RT_TOUCH=1`, `RT_NOVSYNC=1`, `RT_NOGRAB=1`, `RT_WINDOW=WxH`, `RT_MODE=WxHx32`.

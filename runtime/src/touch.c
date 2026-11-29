@@ -28,17 +28,18 @@ static const Btn g_btns[] = {
     {0.74f, 0.45f, 0.87f, 0.62f, "HB", 0x39, 0x20, 0, true, 0},
     {0.87f, 0.30f, 1.00f, 0.45f, "GEAR+", 0x1E, 'A', 0, true, 0},
     {0.74f, 0.30f, 0.87f, 0.45f, "GEAR-", 0x2C, 'Z', 0, true, 0},
-    {0.00f, 0.00f, 0.08f, 0.10f, "ESC", 0x01, 0x1B, 0, false, 0},
-    {0.08f, 0.00f, 0.16f, 0.10f, "HIDE", 0, 0, 1, false, 0},
-    {0.30f, 0.00f, 0.38f, 0.10f, "ENG", 0x12, 'E', 0, true, 0},
-    {0.38f, 0.00f, 0.46f, 0.10f, "LIGHT", 0x26, 'L', 0, true, 0},
-    {0.46f, 0.00f, 0.54f, 0.10f, "HORN", 0x23, 'H', 0, true, 0},
-    {0.54f, 0.00f, 0.62f, 0.10f, "CAM", 0, 0, 2, true, 0},
-    {0.62f, 0.00f, 0.70f, 0.10f, "MAP", 0x32, 'M', 0, true, 0},
-    {0.70f, 0.00f, 0.78f, 0.10f, "ATT", 0x14, 'T', 0, true, 0},
-    {0.78f, 0.00f, 0.86f, 0.10f, "DET", 0x20, 'D', 0, true, 0},
-    {0.86f, 0.00f, 0.93f, 0.10f, "NOTE", 0x31, 'N', 0, true, 0},
-    {0.93f, 0.00f, 1.00f, 0.10f, "ENTER", 0x1C, 0x0D, 0, false, 0},
+    {0.00f, 0.11f, 0.08f, 0.20f, "ESC", 0x01, 0x1B, 0, false, 0},
+    {0.08f, 0.11f, 0.16f, 0.20f, "HIDE", 0, 0, 1, false, 0},
+    {0.16f, 0.11f, 0.24f, 0.20f, "KEYS", 0, 0, 3, false, 0},
+    {0.30f, 0.11f, 0.38f, 0.20f, "ENG", 0x12, 'E', 0, true, 0},
+    {0.38f, 0.11f, 0.46f, 0.20f, "LIGHT", 0x26, 'L', 0, true, 0},
+    {0.46f, 0.11f, 0.54f, 0.20f, "HORN", 0x23, 'H', 0, true, 0},
+    {0.54f, 0.11f, 0.62f, 0.20f, "CAM", 0, 0, 2, true, 0},
+    {0.62f, 0.11f, 0.70f, 0.20f, "MAP", 0x32, 'M', 0, true, 0},
+    {0.70f, 0.11f, 0.78f, 0.20f, "ATT", 0x14, 'T', 0, true, 0},
+    {0.78f, 0.11f, 0.86f, 0.20f, "DET", 0x20, 'D', 0, true, 0},
+    {0.86f, 0.11f, 0.93f, 0.20f, "NOTE", 0x31, 'N', 0, true, 0},
+    {0.93f, 0.11f, 1.00f, 0.20f, "ENTER", 0x1C, 0x0D, 0, false, 0},
 };
 #define NBTN (int)(sizeof g_btns / sizeof g_btns[0])
 
@@ -66,11 +67,14 @@ static int hit(float x, float y) {
     return -1;
 }
 
+void plat_toggle_text_input(void);
+
 static void press(int i, bool down) {
     const Btn* b = &g_btns[i];
     g_pressed[i] = down;
     if (b->kind == 0) plat_key(b->dik, b->vk, down);
     else if (b->kind == 1 && down) g_driving = !g_driving;
+    else if (b->kind == 3 && down) plat_toggle_text_input();
     else if (b->kind == 2) {
         static const uint8_t cams[7] = {0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
         if (down) g_cam = (g_cam + 1) % 7;
@@ -85,8 +89,13 @@ static void to_guest(float x, float y, int* gx, int* gy) {
     *gy = (int)(y * (float)gh / g_sh);
 }
 
+static void check_env(void) {
+    static int done;
+    if (!done) { done = 1; if (getenv("RT_TOUCH")) g_enabled = atoi(getenv("RT_TOUCH")) != 0; }
+}
+
 bool touch_event(int type, float x, float y, long finger) {
-    if (getenv("RT_TOUCH")) g_enabled = atoi(getenv("RT_TOUCH")) != 0;
+    check_env();
     int slot = -1;
     for (int i = 0; i < MAXF; i++) if (g_f[i].used && g_f[i].id == finger) slot = i;
     if (type == 0) {
@@ -218,6 +227,7 @@ static void arrow(int dir, float cx, float cy, float s) {
 void touch_draw(int w, int h) {
     g_sw = (float)w;
     g_sh = (float)h;
+    check_env();
     if (!g_enabled) return;
     load_gl();
     if (!gl.ok) return;
