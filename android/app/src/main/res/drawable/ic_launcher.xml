@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- simple truck silhouette -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#B71C1C" android:pathData="M2,10h28v22h-28z" />
+    <path android:fillColor="#37474F" android:pathData="M31,16h9l6,8v8h-15z" />
+    <path android:fillColor="#90CAF9" android:pathData="M33,18h6l4,5h-10z" />
+    <path android:fillColor="#212121" android:pathData="M10,36m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+    <path android:fillColor="#212121" android:pathData="M22,36m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+    <path android:fillColor="#212121" android:pathData="M39,36m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>

@@ -1,0 +1,66 @@
+name: Android APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python dependencies
+        run: pip install pefile==2024.8.26 capstone==5.0.7
+
+      - name: Third-party sources (SDL2, gl4es)
+        run: tools/fetch_deps.sh
+
+      # The game binaries are copyrighted and never stored in this repository.
+      # To build an APK that contains the recompiled game, keep the 14 game
+      # executables/DLLs in a PRIVATE repository, set the repository variable
+      # GAME_BIN_REPO (owner/name) and the secret GAME_BIN_TOKEN (read access),
+      # and make this repository private too so the APK artifact is not public.
+      - name: Recompile game code (only for private repositories)
+        env:
+          GAME_BIN_TOKEN: ${{ secrets.GAME_BIN_TOKEN }}
+          GAME_BIN_REPO: ${{ vars.GAME_BIN_REPO }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ -n "$GAME_BIN_TOKEN" ] && [ -n "$GAME_BIN_REPO" ] && [ "$REPO_PRIVATE" = "true" ]; then
+            git clone --depth 1 "https://x-access-token:${GAME_BIN_TOKEN}@github.com/${GAME_BIN_REPO}.git" gamebin
+            python3 recomp/recomp.py --game gamebin --out build/gen
+            echo "GEN_DIR=$PWD/build/gen" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No private game binaries configured - building the placeholder APK (runtime only)."
+          fi
+
+      - name: Android NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        run: gradle -p android assembleRelease -PrecompGenDir="${GEN_DIR:-}" --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardtruck-port-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 7
