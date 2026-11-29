@@ -619,6 +619,16 @@ uint32_t plat_ticks_ms(void) { return (uint32_t)(plat_time_s() * 1000.0); }
 double plat_time_s(void) { return (double)(SDL_GetPerformanceCounter() - g_t0) / g_freq; }
 void plat_sleep_ms(uint32_t ms) { SDL_Delay(ms); }
 
+/* tell the player why the game stopped instead of just disappearing */
+void plat_fatal_message(const char* msg) {
+    if (getenv("RT_NOBOX") || getenv("RT_INPUT")) return;
+    char text[1400];
+    snprintf(text, sizeof text,
+             "The game stopped because the port hit an unsupported situation:\n\n%s\n\n"
+             "Details are in port/port.log (it is kept as port.prev.log after the next start).", msg);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Hard Truck Port", text, g_win);
+}
+
 void plat_quit(int code) {
     rt_log("quit(%d)", code);
     SDL_Quit();

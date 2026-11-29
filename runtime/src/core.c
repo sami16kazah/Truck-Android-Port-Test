@@ -72,8 +72,11 @@ static void dump_cpu(CPU* c) {
 }
 
 void rt_fatal(const char* fmt, ...) {
-    va_list ap; va_start(ap, fmt); vlog("FATAL: ", fmt, ap); va_end(ap);
+    char msg[1024];
+    va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
+    rt_log("FATAL: %s", msg);
     dump_cpu(cpu_current());
+    plat_fatal_message(msg);
     plat_quit(1);
 }
 

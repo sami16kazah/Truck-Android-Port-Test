@@ -122,3 +122,4 @@ uint32_t plat_ticks_ms(void);
 double plat_time_s(void);
 void plat_sleep_ms(uint32_t ms);
 void plat_quit(int code) __attribute__((noreturn));
+void plat_fatal_message(const char* msg);
