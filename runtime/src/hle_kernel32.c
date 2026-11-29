@@ -408,6 +408,18 @@ static void k_SetEvent(CPU* c) {
     RETURN_STD(1, 1);
 }
 
+/* used by the DirectSound mixer thread */
+uint32_t k32_set_event(uint32_t handle) {
+    HandleEnt* h = handle_get(handle, H_EVENT);
+    if (!h) return 0;
+    Event* e = h->p;
+    pthread_mutex_lock(&e->m);
+    e->signaled = true;
+    pthread_cond_broadcast(&e->cv);
+    pthread_mutex_unlock(&e->m);
+    return 1;
+}
+
 static void k_ResetEvent(CPU* c) {
     HandleEnt* h = handle_get(ARG(0), H_EVENT);
     if (!h) RETURN_STD(0, 1);

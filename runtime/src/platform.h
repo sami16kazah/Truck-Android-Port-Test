@@ -45,3 +45,4 @@ int plat_audio_rate(void);
 /* touch overlay drawn after each frame */
 void touch_draw(int w, int h);
 bool touch_event(int type, float x, float y, long finger);
+void plat_type_text(const char* text);

@@ -87,7 +87,13 @@ void plat_mouse_take_delta(int* dx, int* dy, int* dz) {
 uint8_t plat_mouse_buttons(void) { return g_mbtn; }
 void plat_mouse_pos(int* x, int* y) { *x = g_mx; *y = g_my; }
 void plat_warp_mouse(int x, int y) {
-    /* only the model: warping the host pointer would feed a fake delta back in */
+    /* SetCursorPos. The game's UI cursor is integrated from DirectInput deltas;
+     * in driving mode it re-centres the Windows cursor every frame for mouse
+     * look without moving its own cursor. So only the first call (start-up
+     * centring) seeds our model of the UI cursor. Never warp the host pointer. */
+    static bool seeded;
+    if (seeded) return;
+    seeded = true;
     pthread_mutex_lock(&g_ilock);
     g_mx = x; g_my = y;
     pthread_mutex_unlock(&g_ilock);
@@ -171,6 +177,48 @@ void plat_key(uint8_t dik, uint32_t vk, bool down) {
         if (!down) lp |= 0xC0000000u;
         else if (was) lp |= 0x40000000u;
         plat_post_msg(down ? 0x100 : 0x101, vk, lp);  /* WM_KEYDOWN / WM_KEYUP */
+    }
+}
+
+/* Text from the IME / scripts: the game reads typing from DirectInput key
+ * events, so every character becomes a (shift +) key press and release. */
+static uint8_t ascii_to_dik(char ch, bool* shift) {
+    static const char* row_num = "1234567890-=";
+    static const char* row_num_s = "!@#$%^&*()_+";
+    static const char* qwerty = "qwertyuiop[]";
+    static const char* qwerty_s = "QWERTYUIOP{}";
+    static const char* asdf = "asdfghjkl;'`";
+    static const char* asdf_s = "ASDFGHJKL:\"~";
+    static const char* zxcv = "zxcvbnm,./";
+    static const char* zxcv_s = "ZXCVBNM<>?";
+    *shift = false;
+    const char* p;
+    if (ch == ' ') return 0x39;
+    if ((p = strchr(row_num, ch))) return (uint8_t)(0x02 + (p - row_num));
+    if ((p = strchr(row_num_s, ch))) { *shift = true; return (uint8_t)(0x02 + (p - row_num_s)); }
+    if ((p = strchr(qwerty, ch))) return (uint8_t)(0x10 + (p - qwerty));
+    if ((p = strchr(qwerty_s, ch))) { *shift = true; return (uint8_t)(0x10 + (p - qwerty_s)); }
+    if ((p = strchr(asdf, ch))) return (uint8_t)(0x1E + (p - asdf));
+    if ((p = strchr(asdf_s, ch))) { *shift = true; return (uint8_t)(0x1E + (p - asdf_s)); }
+    if (ch == '\\') return 0x2B;
+    if (ch == '|') { *shift = true; return 0x2B; }
+    if ((p = strchr(zxcv, ch))) return (uint8_t)(0x2C + (p - zxcv));
+    if ((p = strchr(zxcv_s, ch))) { *shift = true; return (uint8_t)(0x2C + (p - zxcv_s)); }
+    return 0;
+}
+
+void plat_type_text(const char* text) {
+    for (const unsigned char* t = (const unsigned char*)text; *t; t++) {
+        bool shift;
+        uint8_t dik = ascii_to_dik((char)*t, &shift);
+        if (*t < 0x80) plat_post_msg(0x102, *t, 1);   /* WM_CHAR for window-message based text */
+        if (!dik) continue;
+        pthread_mutex_lock(&g_ilock);
+        if (shift) push_ev(g_kev, &g_kt, &g_kh, 0x2A, 0x80);
+        push_ev(g_kev, &g_kt, &g_kh, dik, 0x80);
+        push_ev(g_kev, &g_kt, &g_kh, dik, 0);
+        if (shift) push_ev(g_kev, &g_kt, &g_kh, 0x2A, 0);
+        pthread_mutex_unlock(&g_ilock);
     }
 }
 
@@ -292,8 +340,14 @@ static void handle_event(SDL_Event* e) {
                  e->type == SDL_KEYDOWN);
         break;
     case SDL_TEXTINPUT:
+#ifdef __ANDROID__
+        /* soft keyboard: no key events, only text */
+        plat_type_text(e->text.text);
+#else
+        /* hardware keyboard: DirectInput already saw the keys */
         for (const unsigned char* p = (const unsigned char*)e->text.text; *p; p++)
             if (*p < 0x80) plat_post_msg(0x102, *p, 1);  /* WM_CHAR */
+#endif
         break;
     case SDL_MOUSEMOTION: {
         if (e->motion.which == SDL_TOUCH_MOUSEID || getenv("RT_INPUT")) break;
@@ -348,7 +402,7 @@ static void handle_event(SDL_Event* e) {
 }
 
 /* debug: RT_INPUT="t:click:x,y;t:key:DIK_hex,seconds;t:move:x,y" scripted input (guest coords) */
-typedef struct { double t; int kind, a, b; double dur; int state; } ScriptEv;
+typedef struct { double t; int kind, a, b; double dur; int state; char* text; } ScriptEv;
 static ScriptEv g_script[64];
 static int g_nscript = -1;
 
@@ -364,7 +418,11 @@ static void script_parse(void) {
         char kind[16] = {0};
         double t = 0, dur = 0.15;
         int a = 0, b = 0;
-        if (sscanf(tok, "%lf:%15[a-z]:%x,%lf", &t, kind, &a, &dur) >= 3 && !strcmp(kind, "key")) {
+        char text[64] = {0};
+        if (sscanf(tok, "%lf:text:%63[^;]", &t, text) == 2) {
+            *e = (ScriptEv){t, 4, 0, 0, 0, 0};
+            e->text = strdup(text);
+        } else if (sscanf(tok, "%lf:%15[a-z]:%x,%lf", &t, kind, &a, &dur) >= 3 && !strcmp(kind, "key")) {
             *e = (ScriptEv){t, 2, a, 0, dur, 0};
         } else if (sscanf(tok, "%lf:%15[a-z]:%d,%d", &t, kind, &a, &b) == 4) {
             *e = (ScriptEv){t, !strcmp(kind, "click") ? 1 : 3, a, b, 0.15, 0};
@@ -385,6 +443,10 @@ static void script_run(void) {
             if (e->kind == 1) plat_mouse_button(0, true);
             if (e->kind == 2) plat_key((uint8_t)e->a, 0, true);
             if (e->kind == 3) e->state = 2;
+            if (e->kind == 4) {
+                plat_type_text(e->text);
+                e->state = 2;
+            }
             rt_log("script: event %d at %.1fs", i, now);
         } else if (e->state == 1 && now >= e->t + e->dur) {
             e->state = 2;
@@ -478,7 +540,7 @@ bool plat_gl_create(void) {
     set_getmainfbsize(main_fb_size);
     initialize_gl4es();
 #endif
-    SDL_GL_SetSwapInterval(1);
+    SDL_GL_SetSwapInterval(getenv("RT_NOVSYNC") ? 0 : 1);
     rt_log("GL context created");
     return true;
 }
@@ -514,6 +576,15 @@ static void debug_capture(int w, int h) {
 }
 
 void plat_gl_swap(void) {
+    static double t_last;
+    static int frames;
+    frames++;
+    double now = plat_time_s();
+    if (now - t_last >= 10.0) {
+        if (t_last > 0) rt_log("fps: %.1f", frames / (now - t_last));
+        t_last = now;
+        frames = 0;
+    }
     int w, h;
     SDL_GL_GetDrawableSize(g_win, &w, &h);
     touch_draw(w, h);

@@ -19,7 +19,12 @@ typedef struct Buf {
     int32_t vol, pan;
     float gl, gr;
     uint32_t obj;
+    int refs;
+    int nnotify;
+    uint32_t notify_off[16], notify_ev[16];
 } Buf;
+
+uint32_t k32_set_event(uint32_t handle);
 
 #define MAX_BUF 256
 static Buf g_buf[MAX_BUF];
@@ -36,6 +41,20 @@ static void update_gain(Buf* b) {
     b->gr = v * r;
 }
 
+/* signal events whose offsets lie in (from, to] of a buffer that wraps at size */
+static void fire_notify(Buf* b, uint32_t from, uint32_t to, bool wrapped) {
+    for (int k = 0; k < b->nnotify; k++) {
+        uint32_t o = b->notify_off[k];
+        if (o == 0xFFFFFFFFu) continue;
+        bool hit = wrapped ? (o > from || o <= to) : (o > from && o <= to);
+        if (hit) k32_set_event(b->notify_ev[k]);
+    }
+}
+static void notify_stop(Buf* b) {
+    for (int k = 0; k < b->nnotify; k++)
+        if (b->notify_off[k] == 0xFFFFFFFFu) k32_set_event(b->notify_ev[k]);
+}
+
 static void mix(int16_t* out, int frames) {
     static float acc[8192];
     int orate = plat_audio_rate();
@@ -48,11 +67,13 @@ static void mix(int16_t* out, int frames) {
         double step = (double)(b->freq ? b->freq : b->rate) / orate;
         const uint8_t* src = G(b->data);
         double pos = b->pos;
+        uint32_t start_byte = (uint32_t)pos * b->align;
+        bool wrapped = false, ended = false;
         for (int f = 0; f < frames; f++) {
             uint32_t ip = (uint32_t)pos;
             if (ip >= nfr) {
-                if (b->looping) { pos -= nfr; ip = (uint32_t)pos; if (ip >= nfr) { pos = 0; ip = 0; } }
-                else { b->playing = false; pos = 0; break; }
+                if (b->looping) { pos -= nfr; ip = (uint32_t)pos; if (ip >= nfr) { pos = 0; ip = 0; } wrapped = true; }
+                else { b->playing = false; pos = 0; ended = true; break; }
             }
             float l, r;
             const uint8_t* s = src + (size_t)ip * b->align;
@@ -69,12 +90,45 @@ static void mix(int16_t* out, int frames) {
             acc[2 * f + 1] += r * b->gr;
             pos += step;
         }
+        if (g_trace_hle > 2 && (i == 0 || i == 1)) {
+            static int dbg[2];
+            if (++dbg[i] % 100 == 0)
+                rt_log("mixdbg thr=%lx buf%d step=%f before=%.0f after=%.0f nfr=%u looping=%d ended=%d", (unsigned long)pthread_self(), i, step, b->pos, pos, nfr, b->looping, ended);
+        }
         b->pos = pos;
+        if (b->nnotify) {
+            uint32_t end_byte = ((uint32_t)pos % (nfr ? nfr : 1)) * b->align;
+            fire_notify(b, start_byte, end_byte, wrapped || end_byte < start_byte);
+            if (ended) notify_stop(b);
+        }
     }
     for (int k = 0; k < 2 * frames; k++) {
         float v = acc[k];
         out[k] = (int16_t)(v > 32767.f ? 32767 : v < -32768.f ? -32768 : (int)v);
     }
+    if (g_trace_hle > 1) {
+        static int calls;
+        if (++calls % 200 == 0) {
+            char b[512]; int o = 0; b[0] = 0;
+            for (int i = 0; i < MAX_BUF && o < 400; i++)
+                if (g_buf[i].alive && g_buf[i].playing && !g_buf[i].primary)
+                    o += snprintf(b + o, sizeof b - o, " [%d v=%d f=%u pos=%.0f/%u d=%08x a=%u r=%u]", i, g_buf[i].vol, g_buf[i].freq,
+                                  g_buf[i].pos, g_buf[i].align ? g_buf[i].size / g_buf[i].align : 0, g_buf[i].data, g_buf[i].align, g_buf[i].rate);
+            rt_log("mixer t=%.1f frames=%d thr=%lx g_buf=%p playing:%s", plat_time_s(), frames, (unsigned long)pthread_self(), (void*)g_buf, b);
+        }
+    }
+    /* debug: RT_WAV=1 dumps the mix as raw s16 stereo to port/audio.raw */
+    static FILE* dump;
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        if (getenv("RT_WAV")) {
+            char p[1200];
+            snprintf(p, sizeof p, "%s/audio.raw", g_save_dir);
+            dump = fopen(p, "wb");
+        }
+    }
+    if (dump) fwrite(out, 4, (size_t)frames, dump);
 }
 
 /* ---------------------------------------------------------------- common */
@@ -94,9 +148,27 @@ static void s3_SetConeAngles(CPU* c) { RETURN_STD(DS_OK, 4); }
 static void s3_GetConeAngles(CPU* c) { RETURN_STD(DS_OK, 3); }
 static void s3_GetOrientation(CPU* c) { RETURN_STD(DS_OK, 3); }
 
+/* ---------------------------------------------------------------- notify */
+static void n_SetNotificationPositions(CPU* c) {
+    Buf* b = com_host(ARG(0));
+    uint32_t n = ARG(1), arr = ARG(2);
+    if (!b) RETURN_STD(DSERR_INVALIDPARAM, 3);
+    plat_audio_lock();
+    b->nnotify = 0;
+    for (uint32_t i = 0; i < n && i < 16; i++) {
+        b->notify_off[i] = gr32(arr + 8 * i);
+        b->notify_ev[i] = gr32(arr + 8 * i + 4);
+        b->nnotify++;
+    }
+    plat_audio_unlock();
+    if (g_trace_hle > 1) rt_log("SetNotificationPositions(buf=%d, %u)", (int)(b - g_buf), n);
+    RETURN_STD(DS_OK, 3);
+}
+
 /* ---------------------------------------------------------------- buffer */
 static void b_QueryInterface(CPU* c) {
     uint32_t iid = gr32(ARG(1));
+    if (g_trace_hle > 1) rt_log("Buffer::QueryInterface(%08x-...) primary=%d", iid, buf_of(ARG(0)) ? buf_of(ARG(0))->primary : -1);
     uint32_t obj;
     if (iid == 0x279AFA86u) {
         if (!g_3db_vtbl) {
@@ -116,18 +188,25 @@ static void b_QueryInterface(CPU* c) {
         obj = com_new(g_lis_vtbl, 0, NULL);
     } else if (iid == 0xB0210783u) {
         if (!g_ntf_vtbl) {
-            HleFn m[4] = {s3_QueryInterface, any_AddRef, any_AddRef, ok3};
+            HleFn m[4] = {s3_QueryInterface, any_AddRef, any_AddRef, n_SetNotificationPositions};
             g_ntf_vtbl = com_make_vtbl(m, 4, "IDirectSoundNotify");
         }
-        obj = com_new(g_ntf_vtbl, 0, NULL);
+        obj = com_new(g_ntf_vtbl, 0, buf_of(ARG(0)));
     } else {
         obj = ARG(0);
+        Buf* b = buf_of(obj);
+        if (b) b->refs++;
     }
     gw32(ARG(2), obj);
     RETURN_STD(DS_OK, 3);
 }
+static void b_AddRef(CPU* c) {
+    Buf* b = buf_of(ARG(0));
+    RETURN_STD(b ? ++b->refs : 1, 1);
+}
 static void b_Release(CPU* c) {
     Buf* b = buf_of(ARG(0));
+    if (b && --b->refs > 0) RETURN_STD(b->refs, 1);
     if (b) {
         plat_audio_lock();
         b->alive = false;
@@ -174,6 +253,7 @@ static void b_GetFrequency(CPU* c) {
 }
 static void b_GetStatus(CPU* c) {
     Buf* b = buf_of(ARG(0));
+    if (g_trace_hle > 1) rt_log("t=%.2f GetStatus(buf=%d) -> %d", plat_time_s(), (int)(b - g_buf), b->playing);
     gw32(ARG(1), b->playing ? (1u | (b->looping ? 4u : 0)) : 0);
     RETURN_STD(DS_OK, 2);
 }
@@ -198,6 +278,7 @@ static void b_Lock(CPU* c) {
 }
 static void b_Unlock(CPU* c) { RETURN_STD(DS_OK, 5); }
 static void b_Play(CPU* c) {
+    if (g_trace_hle > 1) rt_log("t=%.2f Play(buf=%d flags=%x)", plat_time_s(), (int)(buf_of(ARG(0)) - g_buf), ARG(3));
     Buf* b = buf_of(ARG(0));
     plat_audio_lock();
     b->playing = true;
@@ -205,10 +286,14 @@ static void b_Play(CPU* c) {
     plat_audio_unlock();
     RETURN_STD(DS_OK, 4);
 }
+static void b_Stop_notify(Buf* b) { if (b->nnotify) notify_stop(b); }
 static void b_Stop(CPU* c) {
+    if (g_trace_hle > 1) rt_log("t=%.2f Stop(buf=%d)", plat_time_s(), (int)(buf_of(ARG(0)) - g_buf));
     Buf* b = buf_of(ARG(0));
     plat_audio_lock();
+    bool was = b->playing;
     b->playing = false;
+    if (was) b_Stop_notify(b);
     plat_audio_unlock();
     RETURN_STD(DS_OK, 1);
 }
@@ -233,18 +318,21 @@ static void b_SetFormat(CPU* c) {
     RETURN_STD(DS_OK, 2);
 }
 static void b_SetVolume(CPU* c) {
+    if (g_trace_hle > 1) rt_log("t=%.2f SetVolume(buf=%d %d)", plat_time_s(), (int)(buf_of(ARG(0)) - g_buf), (int)ARG(1));
     Buf* b = buf_of(ARG(0));
     b->vol = (int32_t)ARG(1);
     update_gain(b);
     RETURN_STD(DS_OK, 2);
 }
 static void b_SetPan(CPU* c) {
+    if (g_trace_hle > 1) rt_log("SetPan(buf=%d %d)", (int)(buf_of(ARG(0)) - g_buf), (int)ARG(1));
     Buf* b = buf_of(ARG(0));
     b->pan = (int32_t)ARG(1);
     update_gain(b);
     RETURN_STD(DS_OK, 2);
 }
 static void b_SetFrequency(CPU* c) {
+    if (g_trace_hle > 1) rt_log("t=%.2f SetFrequency(buf=%d %u)", plat_time_s(), (int)(buf_of(ARG(0)) - g_buf), ARG(1));
     buf_of(ARG(0))->freq = ARG(1);
     RETURN_STD(DS_OK, 2);
 }
@@ -259,6 +347,7 @@ static Buf* new_buf(void) {
         if (!g_buf[i].alive) {
             memset(&g_buf[i], 0, sizeof g_buf[i]);
             g_buf[i].alive = true;
+            g_buf[i].refs = 1;
             g_buf[i].gl = g_buf[i].gr = 1.f;
             return &g_buf[i];
         }
@@ -266,7 +355,7 @@ static Buf* new_buf(void) {
 }
 static uint32_t buf_object(Buf* b) {
     if (!g_buf_vtbl) {
-        HleFn m[24] = {b_QueryInterface, any_AddRef, b_Release, b_GetCaps, b_GetCurrentPosition, b_GetFormat,
+        HleFn m[24] = {b_QueryInterface, b_AddRef, b_Release, b_GetCaps, b_GetCurrentPosition, b_GetFormat,
                        b_GetVolume, b_GetPan, b_GetFrequency, b_GetStatus, b_Initialize, b_Lock, b_Play,
                        b_SetCurrentPosition, b_SetFormat, b_SetVolume, b_SetPan, b_SetFrequency, b_Stop,
                        b_Unlock, b_Restore, b_SetFX, b_AcquireResources, b_GetObjectInPath};
@@ -277,7 +366,11 @@ static uint32_t buf_object(Buf* b) {
 }
 
 /* ---------------------------------------------------------------- IDirectSound8 */
-static void ds_QueryInterface(CPU* c) { gw32(ARG(2), ARG(0)); RETURN_STD(DS_OK, 3); }
+static void ds_QueryInterface(CPU* c) {
+    if (g_trace_hle > 1) rt_log("IDirectSound8::QueryInterface(%08x-...)", gr32(ARG(1)));
+    gw32(ARG(2), ARG(0));
+    RETURN_STD(DS_OK, 3);
+}
 static void ds_CreateSoundBuffer(CPU* c) {
     uint32_t desc = ARG(1), out = ARG(2);
     uint32_t flags = gr32(desc + 4), bytes = gr32(desc + 8), wfx = gr32(desc + 16);
@@ -316,6 +409,8 @@ static void ds_DuplicateSoundBuffer(CPU* c) {
     b->alive = true;
     b->playing = false;
     b->pos = 0;
+    b->refs = 1;
+    b->nnotify = 0;
     /* the duplicate shares the sample memory: give it its own copy so Release is simple */
     b->data = gmalloc(o->size ? o->size : 4);
     memcpy(G(b->data), G(o->data), o->size);

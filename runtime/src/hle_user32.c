@@ -213,6 +213,12 @@ static void u_GetWindowLongA(CPU* c) {
 }
 
 /* ---------------------------------------------------------------- messages */
+/* window messages belong to the thread that owns the main window */
+static bool is_ui_thread(CPU* c) {
+    return g_main_tid ? c->thread_id == g_main_tid : c->thread_id == 0x100;
+}
+
+
 typedef struct { uint32_t hwnd, msg, w, l; } QMsg;
 #define TQ 64
 static QMsg g_tq[TQ];
@@ -241,6 +247,7 @@ static void write_msg(uint32_t p, const QMsg* m) {
 
 static void u_PeekMessageA(CPU* c) {
     uint32_t pmsg = ARG(0), remove = ARG(4) & 1;
+    if (!is_ui_thread(c)) RETURN_STD(0, 5);
     plat_pump_events();
     QMsg m;
     if (!next_msg(&m, remove)) RETURN_STD(0, 5);
@@ -288,15 +295,19 @@ uint32_t k32_wait_one(uint32_t handle, uint32_t ms);
 static void u_MsgWaitForMultipleObjects(CPU* c) {
     uint32_t n = ARG(0), hs = ARG(1), ms = ARG(3);
     uint32_t start = plat_ticks_ms();
+    bool ui = is_ui_thread(c);
     for (;;) {
-        plat_pump_events();
-        if (g_tqh != g_tqt || plat_msg_pending()) RETURN_STD(n, 5);
+        if (ui) {
+            plat_pump_events();
+            if (g_tqh != g_tqt || plat_msg_pending()) RETURN_STD(n, 5);
+        }
         for (uint32_t i = 0; i < n; i++)
             if (k32_wait_one(gr32(hs + 4 * i), 0) == 0) RETURN_STD(i, 5);
         uint32_t el = plat_ticks_ms() - start;
         if (ms != 0xFFFFFFFFu && el >= ms) RETURN_STD(0x102, 5);
         uint32_t left = ms == 0xFFFFFFFFu ? 5 : ms - el;
-        plat_wait_event(left < 5 ? left : 5);
+        if (ui) plat_wait_event(left < 5 ? left : 5);
+        else plat_sleep_ms(left < 2 ? left : 2);
     }
 }
 
