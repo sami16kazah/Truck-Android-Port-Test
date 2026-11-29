@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -22,12 +23,26 @@ static void vlog(const char* pfx, const char* fmt, va_list ap) {
     fprintf(stderr, "%s%s\n", pfx, buf);
 #endif
     if (!g_logf && g_save_dir[0]) {
-        char p[1200];
+        char p[1200], prev[1300];
         snprintf(p, sizeof p, "%s/port.log", g_save_dir);
+        snprintf(prev, sizeof prev, "%s/port.prev.log", g_save_dir);
+        rename(p, prev);   /* keep the log of the previous run (e.g. one that crashed) */
         g_logf = fopen(p, "w");
     }
     if (g_logf) { fprintf(g_logf, "%s%s\n", pfx, buf); fflush(g_logf); }
     pthread_mutex_unlock(&g_loglock);
+}
+
+void rt_log_raw(const char* line) {
+#ifdef __ANDROID__
+    __android_log_write(ANDROID_LOG_ERROR, "truckport", line);
+#else
+    fprintf(stderr, "%s\n", line);
+#endif
+    if (g_logf) {
+        int fd = fileno(g_logf);
+        if (write(fd, line, strlen(line)) < 0 || write(fd, "\n", 1) < 0) {}
+    }
 }
 
 void rt_log(const char* fmt, ...) {
@@ -412,21 +427,40 @@ uint32_t com_make_vtbl(const HleFn* methods, int n, const char* iface) {
     return v;
 }
 
-/* object layout: +0 vtbl, +4 host-object index, +8.. extra guest bytes */
-#define MAX_COM 4096
+/* object layout: +0 vtbl, +4 host-object index, +8.. extra guest bytes
+ * Ids of released objects are recycled; a released object keeps its guest
+ * memory but its id field is cleared, so stale calls see com_host() == NULL. */
+#define MAX_COM 8192
 static void* g_com_host[MAX_COM];
 static int g_ncom = 1;
+static int g_com_free[MAX_COM];
+static int g_ncom_free;
 
 uint32_t com_new(uint32_t vtbl, uint32_t extra, void* host) {
     uint32_t o = gcalloc(1, 8 + extra);
     pthread_mutex_lock(&g_hnd_lock);
-    int id = g_ncom++;
-    if (id >= MAX_COM) rt_fatal("too many COM objects");
+    int id;
+    if (g_ncom_free) id = g_com_free[--g_ncom_free];
+    else {
+        id = g_ncom++;
+        if (id >= MAX_COM) { pthread_mutex_unlock(&g_hnd_lock); rt_fatal("too many live COM objects"); }
+    }
     g_com_host[id] = host;
     pthread_mutex_unlock(&g_hnd_lock);
     gw32(o, vtbl);
     gw32(o + 4, (uint32_t)id);
     return o;
+}
+
+void com_free(uint32_t obj) {
+    if (!obj) return;
+    uint32_t id = gr32(obj + 4);
+    if (!id || id >= MAX_COM) return;
+    gw32(obj + 4, 0);
+    pthread_mutex_lock(&g_hnd_lock);
+    g_com_host[id] = NULL;
+    g_com_free[g_ncom_free++] = (int)id;
+    pthread_mutex_unlock(&g_hnd_lock);
 }
 
 void* com_host(uint32_t obj) {

@@ -463,8 +463,10 @@ static void k_WaitForSingleObject(CPU* c) {
     RETURN_STD(k32_wait_one(ARG(0), ARG(1)), 2);
 }
 
+void crash_thread_init(void);
 static void* thread_main(void* p) {
     Thread* t = p;
+    crash_thread_init();
     cpu_set_current(t->cpu);
     uint32_t r = guest_call(t->cpu, t->start, 1, t->param);
     pthread_mutex_lock(&t->m);
@@ -487,7 +489,8 @@ static void k_CreateThread(CPU* c) {
     rt_log("CreateThread start=%s tid=%u", rt_func_name(t->start), t->cpu->thread_id);
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 1 << 20);
+    pthread_attr_setstacksize(&at, 16 << 20);   /* recompiled code is stack hungry */
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_create(&t->th, &at, thread_main, t);
     pthread_attr_destroy(&at);
     RETURN_STD(h, 6);

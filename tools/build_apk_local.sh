@@ -13,4 +13,7 @@ mkdir -p build
   python3 recomp/recomp.py --game /game --out build/gen-android &&
   gradle -p android assembleRelease -PrecompGenDir=/src/build/gen-android --no-daemon'
 cp android/app/build/outputs/apk/release/app-release.apk build/HardTruckPort.apk
-echo "APK: build/HardTruckPort.apk"
+# unstripped library: resolves "libmain.so+0x..." offsets from crash reports
+mkdir -p build/symbols
+find android/app/build/intermediates/cxx -path "*obj/arm64-v8a/libmain.so" -exec cp {} build/symbols/libmain.so \;
+echo "APK: build/HardTruckPort.apk (symbols: build/symbols/libmain.so)"

@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 
 void config_fix(void);
+void crash_install(void);
+void crash_thread_init(void);
 
 static bool file_exists(const char* dir, const char* name) {
     char p[1200];
@@ -35,6 +37,8 @@ int main(int argc, char** argv) {
 }
 
 static int game_main(int argc, char** argv) {
+    crash_install();
+    crash_thread_init();
     const char* dir = NULL;
 #ifdef __ANDROID__
     dir = SDL_AndroidGetExternalStoragePath();
@@ -47,7 +51,7 @@ static int game_main(int argc, char** argv) {
     snprintf(g_save_dir, sizeof g_save_dir, "%s/port", dir);
     mkdir(g_save_dir, 0755);
     g_trace_hle = getenv("RT_TRACE") ? atoi(getenv("RT_TRACE")) : 0;
-    rt_log("Hard Truck port runtime - game dir: %s", g_game_dir);
+    rt_log("Hard Truck port runtime (built " __DATE__ " " __TIME__ ") - game dir: %s", g_game_dir);
 
     plat_init();
     if (!file_exists(g_game_dir, "prism3d.exe") || !file_exists(g_game_dir, "game")) {
@@ -72,6 +76,7 @@ static int game_main(int argc, char** argv) {
     cpu_set_current(c);
     vfs_chdir("C:\\HardTruck");
     loader_init();
+    if (getenv("RT_CRASHTEST")) *(volatile uint32_t*)(g_mem + 4) = 1;   /* debug: test the crash report */
     loader_run_exe(c);
     plat_quit((int)c->eax);
     return 0;

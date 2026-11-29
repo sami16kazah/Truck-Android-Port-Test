@@ -18,7 +18,7 @@ typedef struct Buf {
     uint32_t freq;               /* 0 = native */
     int32_t vol, pan;
     float gl, gr;
-    uint32_t obj;
+    uint32_t obj, obj3d, objlis, objntf;   /* COM objects, sub-interfaces cached per buffer */
     int refs;
     int nnotify;
     uint32_t notify_off[16], notify_ev[16];
@@ -30,7 +30,12 @@ uint32_t k32_set_event(uint32_t handle);
 static Buf g_buf[MAX_BUF];
 static uint32_t g_ds_vtbl, g_buf_vtbl, g_3db_vtbl, g_lis_vtbl, g_ntf_vtbl;
 
-static Buf* buf_of(uint32_t obj) { return com_host(obj); }
+/* released objects resolve to a harmless dummy instead of NULL */
+static Buf g_dead;
+static Buf* buf_of(uint32_t obj) {
+    Buf* b = com_host(obj);
+    return b ? b : &g_dead;
+}
 
 static void update_gain(Buf* b) {
     float v = b->vol <= -10000 ? 0.f : powf(10.f, (float)b->vol / 2000.f);
@@ -151,6 +156,7 @@ static void s3_GetOrientation(CPU* c) { RETURN_STD(DS_OK, 3); }
 /* ---------------------------------------------------------------- notify */
 static void n_SetNotificationPositions(CPU* c) {
     Buf* b = com_host(ARG(0));
+    if (b && !b->alive) b = NULL;
     uint32_t n = ARG(1), arr = ARG(2);
     if (!b) RETURN_STD(DSERR_INVALIDPARAM, 3);
     plat_audio_lock();
@@ -168,7 +174,9 @@ static void n_SetNotificationPositions(CPU* c) {
 /* ---------------------------------------------------------------- buffer */
 static void b_QueryInterface(CPU* c) {
     uint32_t iid = gr32(ARG(1));
-    if (g_trace_hle > 1) rt_log("Buffer::QueryInterface(%08x-...) primary=%d", iid, buf_of(ARG(0)) ? buf_of(ARG(0))->primary : -1);
+    Buf* b = buf_of(ARG(0));
+    if (g_trace_hle > 1) rt_log("Buffer::QueryInterface(%08x-...) primary=%d", iid, b->primary);
+    if (b == &g_dead) { gw32(ARG(2), 0); RETURN_STD(DSERR_NOINTERFACE, 3); }
     uint32_t obj;
     if (iid == 0x279AFA86u) {
         if (!g_3db_vtbl) {
@@ -177,7 +185,8 @@ static void b_QueryInterface(CPU* c) {
                            s3_SetConeAngles, s3_SetPosition, ok3, ok3, ok3, ok3, s3_SetPosition, s3_SetPosition};
             g_3db_vtbl = com_make_vtbl(m, 21, "IDirectSound3DBuffer");
         }
-        obj = com_new(g_3db_vtbl, 0, NULL);
+        if (!b->obj3d) b->obj3d = com_new(g_3db_vtbl, 0, b);
+        obj = b->obj3d;
     } else if (iid == 0x279AFA84u) {
         if (!g_lis_vtbl) {
             HleFn m[18] = {s3_QueryInterface, any_AddRef, any_AddRef, s3_ok_get, s3_ok_get, s3_ok_get,
@@ -185,17 +194,18 @@ static void b_QueryInterface(CPU* c) {
                            s3_SetOrientation, s3_SetPosition, ok3, s3_SetPosition, ok1};
             g_lis_vtbl = com_make_vtbl(m, 18, "IDirectSound3DListener");
         }
-        obj = com_new(g_lis_vtbl, 0, NULL);
+        if (!b->objlis) b->objlis = com_new(g_lis_vtbl, 0, b);
+        obj = b->objlis;
     } else if (iid == 0xB0210783u) {
         if (!g_ntf_vtbl) {
             HleFn m[4] = {s3_QueryInterface, any_AddRef, any_AddRef, n_SetNotificationPositions};
             g_ntf_vtbl = com_make_vtbl(m, 4, "IDirectSoundNotify");
         }
-        obj = com_new(g_ntf_vtbl, 0, buf_of(ARG(0)));
+        if (!b->objntf) b->objntf = com_new(g_ntf_vtbl, 0, b);
+        obj = b->objntf;
     } else {
         obj = ARG(0);
-        Buf* b = buf_of(obj);
-        if (b) b->refs++;
+        b->refs++;
     }
     gw32(ARG(2), obj);
     RETURN_STD(DS_OK, 3);
@@ -206,15 +216,19 @@ static void b_AddRef(CPU* c) {
 }
 static void b_Release(CPU* c) {
     Buf* b = buf_of(ARG(0));
-    if (b && --b->refs > 0) RETURN_STD(b->refs, 1);
-    if (b) {
-        plat_audio_lock();
-        b->alive = false;
-        b->playing = false;
-        plat_audio_unlock();
-        if (b->data && !b->primary) gfree(b->data);
-        b->data = 0;
-    }
+    if (b == &g_dead) RETURN_STD(0, 1);
+    if (--b->refs > 0) RETURN_STD(b->refs, 1);
+    plat_audio_lock();
+    b->alive = false;
+    b->playing = false;
+    plat_audio_unlock();
+    if (b->data && !b->primary) gfree(b->data);
+    b->data = 0;
+    com_free(b->obj);
+    com_free(b->obj3d);
+    com_free(b->objlis);
+    com_free(b->objntf);
+    b->obj = b->obj3d = b->objlis = b->objntf = 0;
     RETURN_STD(0, 1);
 }
 static void b_GetCaps(CPU* c) {
@@ -351,6 +365,8 @@ static Buf* new_buf(void) {
             g_buf[i].gl = g_buf[i].gr = 1.f;
             return &g_buf[i];
         }
+    static int warned;
+    if (!warned++) rt_log("DirectSound: all %d buffers in use", MAX_BUF);
     return NULL;
 }
 static uint32_t buf_object(Buf* b) {
@@ -399,6 +415,7 @@ static void ds_GetCaps(CPU* c) {
 }
 static void ds_DuplicateSoundBuffer(CPU* c) {
     Buf* o = buf_of(ARG(1));
+    if (o == &g_dead) RETURN_STD(DSERR_INVALIDPARAM, 3);
     plat_audio_lock();
     Buf* b = new_buf();
     plat_audio_unlock();
@@ -406,6 +423,7 @@ static void ds_DuplicateSoundBuffer(CPU* c) {
     uint32_t keep = 0;
     (void)keep;
     *b = *o;
+    b->obj3d = b->objlis = b->objntf = 0;
     b->alive = true;
     b->playing = false;
     b->pos = 0;

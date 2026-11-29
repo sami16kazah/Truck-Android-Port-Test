@@ -85,6 +85,7 @@ void hle_unimplemented(CPU* c);
 uint32_t com_make_vtbl(const HleFn* methods, int n, const char* iface);
 uint32_t com_new(uint32_t vtbl, uint32_t extra_bytes, void* host);
 void* com_host(uint32_t obj);
+void com_free(uint32_t obj);
 
 /* ---------------------------------------------------------------- threads */
 CPU* cpu_current(void);
