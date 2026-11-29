@@ -15,8 +15,8 @@ static const int g_sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
 static struct sigaction g_old[32];
 static volatile sig_atomic_t g_in_crash;
 
-static void clog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void clog(const char* fmt, ...) {
+static void crash_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void crash_log(const char* fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -30,10 +30,10 @@ static void describe(const char* what, uintptr_t pc) {
     if (pc && dladdr((void*)pc, &di) && di.dli_fname) {
         const char* base = strrchr(di.dli_fname, '/');
         base = base ? base + 1 : di.dli_fname;
-        clog("  %s %s+0x%lx%s%s", what, base, (unsigned long)(pc - (uintptr_t)di.dli_fbase),
+        crash_log("  %s %s+0x%lx%s%s", what, base, (unsigned long)(pc - (uintptr_t)di.dli_fbase),
              di.dli_sname ? " " : "", di.dli_sname ? di.dli_sname : "");
     } else {
-        clog("  %s %p", what, (void*)pc);
+        crash_log("  %s %p", what, (void*)pc);
     }
 }
 
@@ -53,11 +53,11 @@ static void handler(int sig, siginfo_t* si, void* ctx) {
     fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
 #endif
     uintptr_t fa = (uintptr_t)si->si_addr;
-    clog("CRASH: signal %d (%s), code %d, uptime %.1f s", sig, strsignal(sig), si->si_code, plat_time_s());
+    crash_log("CRASH: signal %d (%s), code %d, uptime %.1f s", sig, strsignal(sig), si->si_code, plat_time_s());
     if (g_mem && fa >= (uintptr_t)g_mem && fa < (uintptr_t)g_mem + ((uintptr_t)1 << 32) + 0x10000)
-        clog("  fault address: guest %08x", (unsigned)(fa - (uintptr_t)g_mem));
+        crash_log("  fault address: guest %08x", (unsigned)(fa - (uintptr_t)g_mem));
     else
-        clog("  fault address: %p", (void*)fa);
+        crash_log("  fault address: %p", (void*)fa);
     describe("pc", pc);
     describe("lr", lr);
     /* frame-pointer chain of host frames */
@@ -70,7 +70,7 @@ static void handler(int sig, siginfo_t* si, void* ctx) {
     }
     CPU* c = cpu_current();
     if (c) {
-        clog("  guest thread %u: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x",
+        crash_log("  guest thread %u: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x",
              c->thread_id, c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
         /* return addresses into game code on the guest stack (state of the last call) */
         int n = 0;
@@ -79,14 +79,14 @@ static void handler(int sig, siginfo_t* si, void* ctx) {
             for (uint32_t m = 0; m < g_recomp_nmodules; m++) {
                 const RecompModule* md = &g_recomp_modules[m];
                 if (v > md->base && v < md->base + md->size) {
-                    clog("  guest [esp+%03x] %s+%x", 4 * i, md->name, v - md->base);
+                    crash_log("  guest [esp+%03x] %s+%x", 4 * i, md->name, v - md->base);
                     n++;
                     break;
                 }
             }
         }
     }
-    clog("  (please send this log; the offsets are resolved against the build's symbols)");
+    crash_log("  (please send this log; the offsets are resolved against the build's symbols)");
     /* let the original handler (debuggerd on Android) run */
     sigaction(sig, &g_old[sig], NULL);
     if (sig == SIGABRT) raise(sig);
